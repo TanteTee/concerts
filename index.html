@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Konzert-Textgenerator</title>
+
+<style>
+body{font-family:system-ui,Arial;max-width:1100px;margin:16px}
+label{font-weight:600;display:block;margin-top:10px}
+input,textarea,button{width:100%;padding:9px;font-size:15px;box-sizing:border-box}
+textarea{min-height:80px}
+
+.grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+@media (max-width:720px){ .grid2{grid-template-columns:1fr} }
+
+details.band{border:1px dashed #bbb;border-radius:10px;margin-top:14px;overflow:hidden}
+details.band summary{cursor:pointer;padding:12px;font-weight:700;background:#f6f6f6}
+
+.outbox{border:1px solid #ccc;border-radius:10px;padding:12px;background:#fafafa}
+.limit{font-weight:700;margin-bottom:6px}
+.limit.red{color:#c0392b}
+
+.warning{margin-top:10px;font-weight:750}
+.warning.ok{color:#2b6}
+.warning.warn{color:#c60}
+
+.actions{margin-top:10px;display:flex;gap:10px;flex-wrap:wrap}
+.actions button{width:auto}
+</style>
+</head>
+
+<body>
+
+<h1>Konzert-Textgenerator</h1>
+
+<label>Konzerttitel</label>
+<input id="title" placeholder="optional">
+
+<div class="grid2">
+  <div>
+    <label>Datum</label>
+    <input id="date" type="date">
+  </div>
+  <div>
+    <label>Eintritt</label>
+    <input id="price" placeholder="z.B. 7-10 €">
+  </div>
+</div>
+
+<div class="grid2">
+  <div>
+    <label>Einlass</label>
+    <input id="doors" type="time">
+  </div>
+  <div>
+    <label>Beginn</label>
+    <input id="start" type="time">
+  </div>
+</div>
+
+<label>Spendenzweck</label>
+<input id="donation" placeholder="optional">
+
+<label>Konzertbeschreibung</label>
+<textarea id="desc"></textarea>
+
+<label>Barrierefreier Alternativtext (Instagram-Bild)</label>
+<textarea id="alttext" placeholder="optional"></textarea>
+
+<h2>Bands</h2>
+<div id="bands"></div>
+
+<div class="actions">
+  <button id="addBandBtn" type="button">+ Band hinzufügen</button>
+  <button id="removeLastBandBtn" type="button">Band entfernen</button>
+</div>
+
+<h2>Ausgabe</h2>
+
+<div id="limit" class="limit">0 / 2200 (Instagram)</div>
+
+<div class="outbox">
+  <pre id="out"></pre>
+</div>
+
+<div id="warnLine" class="warning ok">—</div>
+
+<div class="actions">
+  <button id="copyBtn" type="button">In Zwischenablage kopieren</button>
+  <button id="clearBtn" type="button">Alles zurücksetzen</button>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const gv = (id) => ($ (id)?.value ?? "").trim();
+const bandsDiv = $("bands");
+
+const STORE_KEY = "konzert_textgenerator_v3";
+const LIMITS = { instagram: 2200, telegram: 4096 };
+let bandSerial = 0;
+
+/* ===== Utils ===== */
+function setWarning(text, isWarn){
+  const el = $("warnLine");
+  el.textContent = text;
+  el.className = "warning " + (isWarn ? "warn" : "ok");
+}
+
+function formatDate(dateStr){
+  if(!dateStr) return "";
+  const d = new Date(dateStr);
+  const days = ["So","Mo","Di","Mi","Do","Fr","Sa"];
+  return `${days[d.getDay()]}, ${String(d.getDate()).padStart(2,"0")}.${String(d.getMonth()+1).padStart(2,"0")}.`;
+}
+
+function normalize(text){
+  return (text ?? "")
+    .replace(/\r\n/g,"\n")
+    .split("\n").map(line => line.replace(/[ \t]{2,}/g," ").replace(/[ \t]+$/g,"")).join("\n")
+    .replace(/\n{4,}/g,"\n\n\n")
+    .replace(/^\n+/,"")
+    .replace(/\n+$/,"");
+}
+
+function bindUppercase(el){
+  el.addEventListener("input", () => {
+    const p = el.selectionStart;
+    el.value = el.value.toUpperCase();
+    el.setSelectionRange(p,p);
+    build();
+    saveState();
+  });
+}
+
+/* ===== Bands ===== */
+function createBandBlock({open=true, data=null} = {}){
+  bandSerial++;
+  const id = bandSerial;
+
+  const d = document.createElement("details");
+  d.className = "band";
+  d.open = !!open;
+  d.dataset.bandId = id;
+
+  d.innerHTML = `
+    <summary>Band – <span class="bname">—</span></summary>
+    <div style="padding:12px">
+      <label>Bandname</label>
+      <input id="band${id}">
+
+      <label>Pressetext</label>
+      <textarea id="press${id}"></textarea>
+
+      <div class="grid2">
+        <div><label>Instagram</label><input id="ig${id}"></div>
+        <div><label>Bandcamp</label><input id="bc${id}"></div>
+        <div><label>Facebook</label><input id="fb${id}"></div>
+        <div><label>YouTube</label><input id="yt${id}"></div>
+        <div><label>Website</label><input id="web${id}"></div>
+        <div><label>Spotify/Sonstiges</label><input id="other${id}"></div>
+      </div>
+    </div>
+  `;
+  bandsDiv.appendChild(d);
+
+  const bandInput = $(`band${id}`);
+  const nameSpan = d.querySelector(".bname");
+
+  bindUppercase(bandInput);
+  bandInput.addEventListener("input", () => {
+    nameSpan.textContent = bandInput.value || "—";
+    build(); saveState();
+  });
+
+  d.querySelectorAll("textarea, input").forEach(el => {
+    if(el.id.startsWith("band")) return;
+    el.addEventListener("input", () => { build(); saveState(); });
+  });
+
+  if(data){
+    bandInput.value = data.band ?? "";
+    $(`press${id}`).value = data.press ?? "";
+    $(`ig${id}`).value = data.ig ?? "";
+    $(`bc${id}`).value = data.bc ?? "";
+    $(`fb${id}`).value = data.fb ?? "";
+    $(`yt${id}`).value = data.yt ?? "";
+    $(`web${id}`).value = data.web ?? "";
+    $(`other${id}`).value = data.other ?? "";
+    nameSpan.textContent = bandInput.value || "—";
+  }
+
+  return d;
+}
+
+function addBand(){
+  createBandBlock({open:true});
+  build(); saveState();
+}
+
+function removeLastBand(){
+  if(bandsDiv.children.length <= 1) return;
+  bandsDiv.lastElementChild.remove();
+  build(); saveState();
+}
+
+/* ===== Validation + Warnings ===== */
+function getMissingRequired(){
+  const missing = [];
+  if(!gv("date"))  missing.push("Datum");
+  if(!gv("doors")) missing.push("Einlass");
+  if(!gv("start")) missing.push("Beginn");
+  if(!gv("price")) missing.push("Eintritt");
+
+  const first = bandsDiv.querySelector("details.band");
+  const firstId = first?.dataset.bandId;
+  const b1 = firstId ? ($(`band${firstId}`)?.value ?? "").trim() : "";
+  if(!b1) missing.push("Band 1 (Bandname)");
+
+  return missing;
+}
+
+function updateWarnings(outLen){
+  const msgs = [];
+
+  const missing = getMissingRequired();
+  if(missing.length){
+    msgs.push("Bitte ausfüllen: " + missing.join(", "));
+  }
+
+  if(outLen > LIMITS.instagram){
+    msgs.push(`Instagram über Limit (${LIMITS.instagram})`);
+  }
+
+  if(outLen > LIMITS.telegram){
+    msgs.push(`Telegram über Limit (${LIMITS.telegram})`);
+  }
+
+  if(msgs.length){
+    setWarning("⚠️ " + msgs.join(" · "), true);
+  }else{
+    setWarning("✅ Alles ok (Pflichtfelder + Limits).", false);
+  }
+}
+
+/* ===== Build Output ===== */
+function build(){
+  let t = [];
+
+  // Titel + immer eine Leerzeile danach (wenn Titel existiert)
+  if(gv("title")){
+    t.push(gv("title"));
+    t.push(""); // Leerzeile nach Titel
+  }
+
+  const date = formatDate(gv("date"));
+  if(date) t.push(date);
+
+  if(gv("doors")) t.push(`Einlass: ${gv("doors")} Uhr`);
+  if(gv("start")) t.push(`Beginn: ${gv("start")} Uhr`);
+  if(gv("price")) t.push(`Eintritt: ${gv("price")}`);
+  if(gv("donation")) t.push(`Spendenzweck: ${gv("donation")}`);
+
+  // vor Konzertbeschreibung immer ein Absatz (wenn Beschreibung existiert)
+  if(gv("desc")){
+    t.push("");
+    t.push(gv("desc"));
+  }
+
+  // Bandblöcke sammeln
+  const bandBlocks = [];
+  for(const d of [...bandsDiv.children]){
+    const id = d.dataset.bandId;
+    const band = gv("band"+id);
+    if(!band) continue;
+
+    let b = [];
+    b.push(""); b.push(""); // 2 Leerzeilen vor Bandnamen
+    b.push(band.toUpperCase());
+
+    const press = gv("press"+id);
+    if(press){
+      b.push("");
+      b.push(press);
+    }
+
+    const fields = [
+      ["Instagram","ig"],
+      ["Bandcamp","bc"],
+      ["Facebook","fb"],
+      ["YouTube","yt"],
+      ["Website","web"],
+      ["Spotify/Sonstiges","other"]
+    ];
+    fields.forEach(([label,key])=>{
+      const val = gv(key+id);
+      if(val) b.push(`${label}: ${val}`);
+    });
+
+    bandBlocks.push(b.join("\n"));
+  }
+
+  // KEINE Trennlinie mehr – nur aneinanderreihen (die 2 Leerzeilen vor jedem Band sorgen für Abstand)
+  if(bandBlocks.length){
+    t.push(bandBlocks.join("\n"));
+  }
+
+  // Alt-Text ganz unten, mit 2 Absätzen davor
+  const alt = gv("alttext");
+  if(alt){
+    t.push("");
+    t.push("");
+    t.push("Alt-Text (Instagram):");
+    t.push(alt);
+  }
+
+  const out = normalize(t.join("\n"));
+  $("out").textContent = out || "-";
+
+  const len = out.length;
+  const limit = $("limit");
+  limit.textContent = `${len} / ${LIMITS.instagram} (Instagram)`;
+  limit.classList.toggle("red", len > LIMITS.instagram);
+
+  updateWarnings(len);
+}
+
+/* ===== Auto-save ===== */
+function collectState(){
+  const state = {
+    v: 3,
+    title: $("title").value ?? "",
+    date: $("date").value ?? "",
+    price: $("price").value ?? "",
+    doors: $("doors").value ?? "",
+    start: $("start").value ?? "",
+    donation: $("donation").value ?? "",
+    desc: $("desc").value ?? "",
+    alttext: $("alttext").value ?? "",
+    bands: []
+  };
+
+  for(const d of [...bandsDiv.children]){
+    const id = d.dataset.bandId;
+    state.bands.push({
+      band: ($(`band${id}`)?.value ?? ""),
+      press: ($(`press${id}`)?.value ?? ""),
+      ig: ($(`ig${id}`)?.value ?? ""),
+      bc: ($(`bc${id}`)?.value ?? ""),
+      fb: ($(`fb${id}`)?.value ?? ""),
+      yt: ($(`yt${id}`)?.value ?? ""),
+      web: ($(`web${id}`)?.value ?? ""),
+      other: ($(`other${id}`)?.value ?? "")
+    });
+  }
+  return state;
+}
+
+function saveState(){
+  try{
+    localStorage.setItem(STORE_KEY, JSON.stringify(collectState()));
+  }catch(e){}
+}
+
+function loadState(){
+  try{
+    const raw = localStorage.getItem(STORE_KEY);
+    if(!raw) return false;
+    const s = JSON.parse(raw);
+    if(!s || s.v !== 3) return false;
+
+    $("title").value = s.title ?? "";
+    $("date").value = s.date ?? "";
+    $("price").value = s.price ?? "";
+    $("doors").value = s.doors ?? "";
+    $("start").value = s.start ?? "";
+    $("donation").value = s.donation ?? "";
+    $("desc").value = s.desc ?? "";
+    $("alttext").value = s.alttext ?? "";
+
+    bandsDiv.innerHTML = "";
+    bandSerial = 0;
+    const list = Array.isArray(s.bands) && s.bands.length ? s.bands : [{band:""}];
+    list.forEach((b,i)=>createBandBlock({open:i===0, data:b}));
+
+    return true;
+  }catch(e){
+    return false;
+  }
+}
+
+/* ===== Wire up ===== */
+$("addBandBtn").addEventListener("click", addBand);
+$("removeLastBandBtn").addEventListener("click", removeLastBand);
+
+document.querySelectorAll("input, textarea").forEach(el=>{
+  el.addEventListener("input", () => { build(); saveState(); });
+});
+
+$("copyBtn").addEventListener("click", async () => {
+  try{ await navigator.clipboard.writeText($("out").textContent || ""); }catch(e){}
+});
+
+$("clearBtn").addEventListener("click", () => {
+  localStorage.removeItem(STORE_KEY);
+  location.reload();
+});
+
+/* Init */
+(function init(){
+  const restored = loadState();
+  if(!restored){
+    createBandBlock({open:true});
+  }
+  build();
+  saveState();
+})();
+</script>
+
+</body>
+</html>
